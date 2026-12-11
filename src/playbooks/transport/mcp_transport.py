@@ -1,6 +1,9 @@
 """MCP transport implementation using FastMCP client."""
 
+import base64
 import logging
+import os
+import re
 from typing import Any, Dict, List, Optional
 
 from fastmcp import Client
@@ -73,6 +76,46 @@ class MCPTransport(TransportProtocol):
             except Exception as e:
                 raise ValueError(f"Invalid memory transport configuration: {e}") from e
 
+    def _auth_headers(self) -> Dict[str, str]:
+        """Build HTTP headers from the remote ``auth`` config.
+
+        Supported types mirror MCPAgent.validate: ``bearer`` (token),
+        ``api_key`` (key, sent as ``X-API-Key`` unless ``header`` is set),
+        and ``basic`` (username/password). Values may reference environment
+        variables as ``$NAME`` or ``${NAME}`` so secrets stay out of .pb
+        files, e.g. ``token: ${FLOO_KEY}``. ``mtls`` is not wired to the
+        HTTP transports and raises instead of being silently ignored.
+        """
+        if not self.auth:
+            return {}
+        auth_type = self.auth.get("type")
+
+        def resolve(value: Any, field: str) -> str:
+            text = os.path.expandvars(str(value))
+            unresolved = re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", text)
+            if unresolved:
+                raise ValueError(
+                    f"MCP auth '{field}' references unset environment "
+                    f"variable(s): {', '.join(sorted(set(unresolved)))}"
+                )
+            return text
+
+        if auth_type == "bearer":
+            return {"Authorization": f"Bearer {resolve(self.auth['token'], 'token')}"}
+        if auth_type == "api_key":
+            header = self.auth.get("header", "X-API-Key")
+            return {header: resolve(self.auth["key"], "key")}
+        if auth_type == "basic":
+            credentials = (
+                f"{resolve(self.auth['username'], 'username')}:"
+                f"{resolve(self.auth['password'], 'password')}"
+            )
+            encoded = base64.b64encode(credentials.encode()).decode()
+            return {"Authorization": f"Basic {encoded}"}
+        raise ValueError(
+            f"MCP auth type '{auth_type}' is not supported by the HTTP transports"
+        )
+
     async def connect(self) -> None:
         """Establish connection to the MCP server."""
         if self._connected:
@@ -106,11 +149,21 @@ class MCPTransport(TransportProtocol):
                 self.client = Client(self._memory_server_instance)
             elif self.transport_type.lower() == "streamable-http":
                 # Use StreamableHttpTransport for streamable-http servers
-                transport = StreamableHttpTransport(self.url)
+                headers = self._auth_headers()
+                transport = (
+                    StreamableHttpTransport(self.url, headers=headers)
+                    if headers
+                    else StreamableHttpTransport(self.url)
+                )
                 self.client = Client(transport)
             elif self.transport_type.lower() == "sse":
                 # Use SSETransport for traditional SSE servers
-                transport = SSETransport(self.url)
+                headers = self._auth_headers()
+                transport = (
+                    SSETransport(self.url, headers=headers)
+                    if headers
+                    else SSETransport(self.url)
+                )
                 self.client = Client(transport)
             elif self.transport_type.lower() == "stdio":
                 # For stdio, the URL should be a command/script path

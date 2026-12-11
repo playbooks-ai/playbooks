@@ -1,5 +1,6 @@
 """Tests for the MCP transport implementation."""
 
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -128,6 +129,45 @@ class TestMCPTransport:
         mock_client_class.assert_called_once_with(mock_transport_instance)
 
         assert transport.is_connected
+
+    @pytest.mark.asyncio
+    @patch.dict(os.environ, {"FLOO_KEY": "test-floo-key"})
+    @patch("playbooks.transport.mcp_transport.Client")
+    @patch("playbooks.transport.mcp_transport.StreamableHttpTransport")
+    async def test_connect_streamable_http_bearer_auth_from_env(
+        self, mock_streamable_transport, mock_client_class
+    ):
+        """Bearer auth tokens may reference env vars, e.g. ${FLOO_KEY}."""
+        config = {
+            "url": "https://api.getfloo.com/mcp",
+            "transport": "streamable-http",
+            "auth": {"type": "bearer", "token": "${FLOO_KEY}"},
+        }
+
+        mock_transport_instance = MagicMock()
+        mock_streamable_transport.return_value = mock_transport_instance
+        mock_client_class.return_value = AsyncMock()
+
+        transport = MCPTransport(config)
+        await transport.connect()
+
+        mock_streamable_transport.assert_called_once_with(
+            "https://api.getfloo.com/mcp",
+            headers={"Authorization": "Bearer test-floo-key"},
+        )
+        assert transport.is_connected
+
+    def test_auth_headers_unset_env_var_raises(self):
+        """An unresolved ${VAR} reference fails loudly instead of sending it."""
+        config = {
+            "url": "https://api.getfloo.com/mcp",
+            "transport": "streamable-http",
+            "auth": {"type": "bearer", "token": "${PLAYBOOKS_UNSET_TEST_VAR}"},
+        }
+        transport = MCPTransport(config)
+        with patch.dict(os.environ, {}, clear=True):
+            with pytest.raises(ValueError, match="unset environment"):
+                transport._auth_headers()
 
     @pytest.mark.asyncio
     async def test_connect_already_connected(self):
